@@ -106,18 +106,33 @@ class BasicDataset(Dataset):
             # 4. 将 RGB 颜色标签映射为类别索引
             mask = np.zeros((resized_h, resized_w), dtype=np.int64)
 
-            for i, v in enumerate(mask_values):
-                if img.ndim == 2:
-                    mask[img == v] = i
-                else:
-                    mask[(img == v).all(axis=-1)] = i
+            # 当前的数据集类别映射与我们期望的背景 0、细胞核 1 恰好相反 修改
+            # 背景为0，细胞核为1
+            color_to_class = {
+                (255, 0, 0): 0,  # 红色：背景
+                (0, 0, 255): 1  # 蓝色：细胞核
+            }
+
+            mask = np.full(
+                (img.shape[0], img.shape[1]),
+                -1,
+                dtype=np.int64
+            )
+
+            for color, class_id in color_to_class.items():
+                condition = np.all(img == color, axis=-1)
+                mask[condition] = class_id
+
+            # 检查是否存在无法识别的像素颜色
+            if np.any(mask == -1):
+                raise ValueError("Mask中存在未定义的颜色！")
 
             # 填充区域的类别索引为 0
             mask = np.pad(
                 mask,
                 ((pad_top, pad_bottom), (pad_left, pad_right)),
                 mode='constant',
-                constant_values=1
+                constant_values=0
             )
 
             return mask
@@ -129,7 +144,7 @@ class BasicDataset(Dataset):
             else:
                 img = img.transpose((2, 0, 1))
 
-            # 6. 填充图像，背景填充为黑色
+            # 6. 填充图像，背景填充为白色
             img = np.pad(
                 img,
                 (
@@ -138,7 +153,7 @@ class BasicDataset(Dataset):
                     (pad_left, pad_right)
                 ),
                 mode='constant',
-                constant_values=0
+                constant_values=255
             )
 
             # 7. 归一化到 [0, 1]
