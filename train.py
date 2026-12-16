@@ -140,10 +140,19 @@ def train_model(
                         histograms = {}
                         for tag, value in model.named_parameters():
                             tag = tag.replace('/', '.')
-                            if not (torch.isinf(value) | torch.isnan(value)).any():
-                                histograms['Weights/' + tag] = wandb.Histogram(value.data.cpu())
-                            if not (torch.isinf(value.grad) | torch.isnan(value.grad)).any():
-                                histograms['Gradients/' + tag] = wandb.Histogram(value.grad.data.cpu())
+
+                            # 记录模型权重直方图
+                            if torch.isfinite(value).all():
+                                histograms['Weights/' + tag] = wandb.Histogram(
+                                    value.data.cpu()
+                                )
+
+                            # 记录模型梯度直方图
+                            if value.grad is not None:
+                                if torch.isfinite(value.grad).all():
+                                    histograms['Gradients/' + tag] = wandb.Histogram(
+                                        value.grad.data.cpu()
+                                    )
 
                         val_score = evaluate(model, val_loader, device, amp)
                         scheduler.step(val_score)
@@ -202,13 +211,12 @@ if __name__ == '__main__':
     # Change here to adapt to your data
     # n_channels=3 for RGB images
     # n_classes is the number of probabilities you want to get per pixel
-    model = UNet(n_channels=3, n_classes=args.classes, bilinear=args.bilinear)
+    model = UNet(n_channels=3, n_classes=args.classes,pretrained=True,freeze_encoder=True)
     model = model.to(memory_format=torch.channels_last)
 
     logging.info(f'Network:\n'
                  f'\t{model.n_channels} input channels\n'
-                 f'\t{model.n_classes} output channels (classes)\n'
-                 f'\t{"Bilinear" if model.bilinear else "Transposed conv"} upscaling')
+                 f'\t{model.n_classes} output channels (classes)\n')
 
     if args.load:
         state_dict = torch.load(args.load, map_location=device)

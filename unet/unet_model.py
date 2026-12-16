@@ -1,48 +1,215 @@
-""" Full assembly of the parts to form the complete network """
 
-from .unet_parts import *
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import timm
+
+
+class DoubleConv(nn.Module):
+    """两次卷积：Conv + BN + ReLU"""
+
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+
+        self.double_conv = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels,
+                kernel_size=3, padding=1, bias=False
+            ),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+
+            nn.Conv2d(
+                out_channels, out_channels,
+                kernel_size=3, padding=1, bias=False
+            ),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        return self.double_conv(x)
+
+
+class UpBlock(nn.Module):
+    """上采样 + 跳跃连接 + 双卷积"""
+
+    def __init__(self, in_channels, skip_channels, out_channels):
+        super().__init__()
+
+        self.conv = DoubleConv(
+            in_channels + skip_channels,
+            out_channels
+        )
+
+    def forward(self, x, skip=None, output_size=None):
+
+        if skip is not None:
+            target_size = skip.shape[2:]
+        else:
+            target_size = output_size
+
+        x = F.interpolate(
+            x,
+            size=target_size,
+            mode='bilinear',
+            align_corners=False
+        )
+
+        if skip is not None:
+            x = torch.cat([x, skip], dim=1)
+
+        return self.conv(x)
 
 
 class UNet(nn.Module):
-    def __init__(self, n_channels, n_classes, bilinear=False):
-        super(UNet, self).__init__()
+    """
+    Swin-Tiny + U-Net
+
+    输入：
+        [B, 3, H, W]
+
+    输出：
+        [B, n_classes, H, W]
+    """
+
+    def __init__(
+        self,
+        n_channels=3,
+        n_classes=2,
+        pretrained=True,
+        freeze_encoder=False
+    ):
+        super().__init__()
+
         self.n_channels = n_channels
         self.n_classes = n_classes
-        self.bilinear = bilinear
 
-        self.inc = (DoubleConv(n_channels, 64))
-        self.down1 = (Down(64, 128))
-        self.down2 = (Down(128, 256))
-        self.down3 = (Down(256, 512))
-        factor = 2 if bilinear else 1
-        self.down4 = (Down(512, 1024 // factor))
-        self.up1 = (Up(1024, 512 // factor, bilinear))
-        self.up2 = (Up(512, 256 // factor, bilinear))
-        self.up3 = (Up(256, 128 // factor, bilinear))
-        self.up4 = (Up(128, 64, bilinear))
-        self.outc = (OutConv(64, n_classes))
+        # 1. Swin-Tiny 编码器
+        self.encoder = timm.create_model(
+            'swin_tiny_patch4_window7_224.ms_in1k',
+            pretrained=pretrained,
+            features_only=True,
+            out_indices=(0, 1, 2, 3)
+        )
+
+        # Swin-Tiny 四级特征通道数
+        # 56×56×96
+        # 28×28×192
+        # 14×14×384
+        # 7×7×768
+
+        # 2. U-Net 解码器
+
+        # 7 -> 14，融合 Stage 3
+        self.up1 = UpBlock(
+            in_channels=768,
+            skip_channels=384,
+            out_channels=384
+        )
+
+        # 14 -> 28，融合 Stage 2
+        self.up2 = UpBlock(
+            in_channels=384,
+            skip_channels=192,
+            out_channels=192
+        )
+
+        # 28 -> 56，融合 Stage 1
+        self.up3 = UpBlock(
+            in_channels=192,
+            skip_channels=96,
+            out_channels=96
+        )
+
+        # 56 -> 112，无跳跃连接
+        self.up4 = UpBlock(
+            in_channels=96,
+            skip_channels=0,
+            out_channels=64
+        )
+
+        # 112 -> 224，无跳跃连接
+        self.up5 = UpBlock(
+            in_channels=64,
+            skip_channels=0,
+            out_channels=32
+        )
+
+        # 3. 分割预测头
+        self.outc = nn.Conv2d(
+            32,
+            n_classes,
+            kernel_size=1
+        )
+
+        # 4. 是否冻结编码器
+        if freeze_encoder:
+            for param in self.encoder.parameters():
+                param.requires_grad = False
+
+    def _to_nchw(self, feature, channels):
+        """
+        兼容不同 timm 版本的特征输出格式：
+        NCHW 或 NHWC。
+        """
+
+        if feature.shape[1] == channels:
+            return feature
+
+        if feature.shape[-1] == channels:
+            return feature.permute(0, 3, 1, 2).contiguous()
+
+        raise RuntimeError(
+            f"无法识别特征图格式: {feature.shape}"
+        )
 
     def forward(self, x):
-        x1 = self.inc(x)
-        x2 = self.down1(x1)
-        x3 = self.down2(x2)
-        x4 = self.down3(x3)
-        x5 = self.down4(x4)
-        x = self.up1(x5, x4)
-        x = self.up2(x, x3)
-        x = self.up3(x, x2)
-        x = self.up4(x, x1)
+
+        input_size = x.shape[2:]
+
+        # 1. Swin 编码器提取多尺度特征
+        features = self.encoder(x)
+
+        f1 = self._to_nchw(features[0], 96)
+        f2 = self._to_nchw(features[1], 192)
+        f3 = self._to_nchw(features[2], 384)
+        f4 = self._to_nchw(features[3], 768)
+
+        # 2. U-Net 解码
+        x = self.up1(f4, f3)
+        x = self.up2(x, f2)
+        x = self.up3(x, f1)
+
+        x = self.up4(
+            x,
+            output_size=(input_size[0] // 2, input_size[1] // 2)
+        )
+
+        x = self.up5(
+            x,
+            output_size=input_size
+        )
+
+        # 3. 输出分割结果
         logits = self.outc(x)
+
         return logits
 
-    def use_checkpointing(self):
-        self.inc = torch.utils.checkpoint(self.inc)
-        self.down1 = torch.utils.checkpoint(self.down1)
-        self.down2 = torch.utils.checkpoint(self.down2)
-        self.down3 = torch.utils.checkpoint(self.down3)
-        self.down4 = torch.utils.checkpoint(self.down4)
-        self.up1 = torch.utils.checkpoint(self.up1)
-        self.up2 = torch.utils.checkpoint(self.up2)
-        self.up3 = torch.utils.checkpoint(self.up3)
-        self.up4 = torch.utils.checkpoint(self.up4)
-        self.outc = torch.utils.checkpoint(self.outc)
+
+if __name__ == '__main__':
+
+    model = UNet(
+        n_channels=3,
+        n_classes=2,
+        pretrained=False,
+        freeze_encoder=False
+    )
+
+    x = torch.randn(1, 3, 224, 224)
+
+    with torch.no_grad():
+        y = model(x)
+
+    print("输入尺寸：", x.shape)
+    print("输出尺寸：", y.shape)
