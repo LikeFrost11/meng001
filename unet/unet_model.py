@@ -85,6 +85,30 @@ class UNet(nn.Module):
         self.n_channels = n_channels
         self.n_classes = n_classes
 
+        self.cnn_branch = ShallowCNN(
+            in_channels=3,
+            out_channels=64
+        )
+
+        self.cnn_decode_fusion = nn.Sequential(
+            nn.Conv2d(
+                128, 64,
+                kernel_size=1,
+                bias=False
+            ),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+
+            nn.Conv2d(
+                64, 64,
+                kernel_size=3,
+                padding=1,
+                bias=False
+            ),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True)
+        )
+
         # 1. Swin-Tiny 编码器
         self.encoder = timm.create_model(
             'swin_tiny_patch4_window7_224.ms_in1k',
@@ -168,8 +192,13 @@ class UNet(nn.Module):
 
         input_size = x.shape[2:]
 
+        # cnn分支输出112*112的浅层高分辨率特征
+        cnn_feature = self.cnn_branch(x)
+
         # 1. Swin 编码器提取多尺度特征
         features = self.encoder(x)
+
+
 
         f1 = self._to_nchw(features[0], 96)
         f2 = self._to_nchw(features[1], 192)
@@ -186,6 +215,11 @@ class UNet(nn.Module):
             output_size=(input_size[0] // 2, input_size[1] // 2)
         )
 
+        # CNN 特征与解码器特征融合
+        x = torch.cat([x, cnn_feature], dim=1)
+
+        x = self.cnn_decode_fusion(x)
+
         x = self.up5(
             x,
             output_size=input_size
@@ -197,19 +231,132 @@ class UNet(nn.Module):
         return logits
 
 
+
+import torch
+import torch.nn as nn
+
+
+class ConvBNReLU(nn.Module):
+    """普通卷积 + BN + ReLU"""
+
+    def __init__(self, in_channels, out_channels,
+                 kernel_size=3, stride=1):
+
+        super().__init__()
+
+        self.block = nn.Sequential(
+            nn.Conv2d(
+                in_channels,
+                out_channels,
+                kernel_size=kernel_size,
+                stride=stride,
+                padding=kernel_size // 2,
+                bias=False
+            ),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class DepthwiseSeparableConv(nn.Module):
+    """深度可分离卷积"""
+
+    def __init__(self, in_channels, out_channels, stride=1):
+
+        super().__init__()
+
+        self.block = nn.Sequential(
+
+            # Depthwise Conv
+            nn.Conv2d(
+                in_channels,
+                in_channels,
+                kernel_size=3,
+                stride=stride,
+                padding=1,
+                groups=in_channels,
+                bias=False
+            ),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True),
+
+            # Pointwise Conv
+            nn.Conv2d(
+                in_channels,
+                out_channels,
+                kernel_size=1,
+                bias=False
+            ),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class ShallowCNN(nn.Module):
+    """
+    轻量 CNN 浅层特征提取分支
+
+    Input:
+        [B, 3, 224, 224]
+
+    Output:
+        [B, 64, 112, 112]
+    """
+
+    def __init__(self, in_channels=3, out_channels=64):
+
+        super().__init__()
+
+        self.stem = ConvBNReLU(
+            in_channels,
+            32,
+            kernel_size=3,
+            stride=1
+        )
+
+        self.detail_conv = DepthwiseSeparableConv(
+            32,
+            32,
+            stride=1
+        )
+
+        self.downsample = DepthwiseSeparableConv(
+            32,
+            out_channels,
+            stride=2
+        )
+
+    def forward(self, x):
+
+        x = self.stem(x)
+        x = self.detail_conv(x)
+        x = self.downsample(x)
+
+        return x
+
+
 if __name__ == '__main__':
 
-    model = UNet(
-        n_channels=3,
-        n_classes=2,
-        pretrained=False,
-        freeze_encoder=False
+    model = ShallowCNN(
+        in_channels=3,
+        out_channels=64
     )
 
     x = torch.randn(1, 3, 224, 224)
 
-    with torch.no_grad():
-        y = model(x)
+    y = model(x)
 
-    print("输入尺寸：", x.shape)
-    print("输出尺寸：", y.shape)
+    print("输入尺寸:", x.shape)
+    print("输出尺寸:", y.shape)
+
+    total_params = sum(
+        p.numel() for p in model.parameters()
+    )
+
+    print("参数量:", total_params)
