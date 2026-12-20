@@ -42,6 +42,8 @@ class UpBlock(nn.Module):
             out_channels
         )
 
+        self.eca_attention = ECABlock()
+
     def forward(self, x, skip=None, output_size=None):
 
         if skip is not None:
@@ -58,6 +60,7 @@ class UpBlock(nn.Module):
 
         if skip is not None:
             x = torch.cat([x, skip], dim=1)
+            x = self.eca_attention(x)
 
         return self.conv(x)
 
@@ -90,10 +93,13 @@ class UNet(nn.Module):
             out_channels=64
         )
 
+        self.eca_attention = ECABlock()
+
         self.cnn_decode_fusion = nn.Sequential(
             nn.Conv2d(
                 128, 64,
-                kernel_size=1,
+                kernel_size=3,
+                padding=1,
                 bias=False
             ),
             nn.BatchNorm2d(64),
@@ -217,6 +223,7 @@ class UNet(nn.Module):
 
         # CNN 特征与解码器特征融合
         x = torch.cat([x, cnn_feature], dim=1)
+        x = self.eca_attention(x)
 
         x = self.cnn_decode_fusion(x)
 
@@ -339,6 +346,32 @@ class ShallowCNN(nn.Module):
         x = self.downsample(x)
 
         return x
+
+class ECABlock(nn.Module):
+    def __init__(self, kernel_size=3):
+        super().__init__()
+
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+
+        self.conv = nn.Conv1d(
+            1, 1,
+            kernel_size=kernel_size,
+            padding=(kernel_size - 1) // 2,
+            bias=False
+        )
+
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        y = self.avg_pool(x)
+        y = y.squeeze(-1).transpose(-1, -2)
+
+        y = self.conv(y)
+
+        y = y.transpose(-1, -2).unsqueeze(-1)
+        y = self.sigmoid(y)
+
+        return x * y
 
 
 if __name__ == '__main__':
