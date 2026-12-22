@@ -4,6 +4,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 import timm
 
+from nets.mobilenetv2 import MobileNetV2Backbone
+from nets.resnet_model import ResNet18Encoder
+
 
 class DoubleConv(nn.Module):
     """两次卷积：Conv + BN + ReLU"""
@@ -93,6 +96,12 @@ class UNet(nn.Module):
             out_indices=(0, 1, 2, 3)
         )
 
+        # ResNet18 编码器
+        self.resnet_encoder = ResNet18Encoder(in_channels=3)
+
+        # MobileNetV2 编码器
+        # self.mobilenet_encoder = MobileNetV2Backbone()
+
         # Swin-Tiny 四级特征通道数
         # 56×56×96
         # 28×28×192
@@ -101,44 +110,46 @@ class UNet(nn.Module):
 
         # 2. U-Net 解码器
 
+        nett_block_channel = 1280
+
         # 7 -> 14，融合 Stage 3
         self.up1 = UpBlock(
-            in_channels=768,
-            skip_channels=384,
-            out_channels=384
+            in_channels=nett_block_channel,
+            skip_channels=int(nett_block_channel // 2),
+            out_channels=int(nett_block_channel // 2)
         )
 
         # 14 -> 28，融合 Stage 2
         self.up2 = UpBlock(
-            in_channels=384,
-            skip_channels=192,
-            out_channels=192
+            in_channels=int(nett_block_channel // 2),
+            skip_channels=int(nett_block_channel // 4),
+            out_channels=int(nett_block_channel // 4)
         )
 
         # 28 -> 56，融合 Stage 1
         self.up3 = UpBlock(
-            in_channels=192,
-            skip_channels=96,
-            out_channels=96
+            in_channels=int(nett_block_channel // 4),
+            skip_channels=int(nett_block_channel // 8),
+            out_channels=int(nett_block_channel // 8)
         )
 
         # 56 -> 112，无跳跃连接
         self.up4 = UpBlock(
-            in_channels=96,
+            in_channels=int(nett_block_channel // 8),
             skip_channels=0,
-            out_channels=64
+            out_channels=int(nett_block_channel // 16)
         )
 
         # 112 -> 224，无跳跃连接
         self.up5 = UpBlock(
-            in_channels=64,
+            in_channels=int(nett_block_channel // 16),
             skip_channels=0,
-            out_channels=32
+            out_channels=int(nett_block_channel // 32)
         )
 
         # 3. 分割预测头
         self.outc = nn.Conv2d(
-            32,
+            int(nett_block_channel // 32),
             n_classes,
             kernel_size=1
         )
@@ -171,10 +182,19 @@ class UNet(nn.Module):
         # 1. Swin 编码器提取多尺度特征
         features = self.encoder(x)
 
+        # ResNet18 四阶段特征
+        r1, r2, r3, r4 = self.resnet_encoder(x)
+        # r1, r2, r3, r4 = self.mobilenet_encoder(x)
+
         f1 = self._to_nchw(features[0], 96)
         f2 = self._to_nchw(features[1], 192)
         f3 = self._to_nchw(features[2], 384)
         f4 = self._to_nchw(features[3], 768)
+
+        f1 = torch.cat([f1, r1], dim=1)
+        f2 = torch.cat([f2, r2], dim=1)
+        f3 = torch.cat([f3, r3], dim=1)
+        f4 = torch.cat([f4, r4], dim=1)
 
         # 2. U-Net 解码
         x = self.up1(f4, f3)
