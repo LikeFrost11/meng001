@@ -31,7 +31,7 @@ def train_model(
         batch_size: int = 4,
         learning_rate: float = 1e-5,
         val_percent: float = 0.1,
-        save_checkpoint: bool = True,
+        save_checkpoint: bool = False,
         img_scale: float = 0.5,
         amp: bool = False,
         weight_decay: float = 1e-8,
@@ -78,14 +78,22 @@ def train_model(
     ''')
 
     # 4. Set up the optimizer, the loss, the learning rate scheduler and the loss scaling for AMP
-    optimizer = optim.RMSprop(model.parameters(),
-                              lr=learning_rate, weight_decay=weight_decay, momentum=momentum, foreach=True)
+    # optimizer = optim.RMSprop(model.parameters(),
+    #                           lr=learning_rate, weight_decay=weight_decay, momentum=momentum, foreach=True)
+    optimizer = optim.Adam(model.parameters(),
+                           lr=learning_rate,
+                           weight_decay=weight_decay,
+                           foreach=True)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, 'max', patience=5)  # goal: maximize Dice score
     grad_scaler = torch.amp.GradScaler(enabled=amp)
     criterion = nn.CrossEntropyLoss() if model.n_classes > 1 else nn.BCEWithLogitsLoss()
     global_step = 0
 
     best_dice = 0
+    best_iou = 0
+    best_pre = 0
+    best_recall = 0
+    best_acc = 0
 
     # 5. Begin training
     for epoch in range(1, epochs + 1):
@@ -154,11 +162,33 @@ def train_model(
                                         value.grad.data.cpu()
                                     )
 
-                        val_score = evaluate(model, val_loader, device, amp)
+                        val_metrics = evaluate(model, val_loader, device, amp)
+
+
+                        logging.info(
+                            'Validation: '
+                            f"Dice: {val_metrics['Dice']:.4f}, "
+                            f"IoU: {val_metrics['IoU']:.4f}, "
+                            f"Precision: {val_metrics['Precision']:.4f}, "
+                            f"Recall: {val_metrics['Recall']:.4f}, "
+                            f"Accuracy: {val_metrics['Accuracy']:.4f}"
+                        )
+
+                        # 仍然使用 Dice 作为模型选择标准
+                        val_score = val_metrics['Dice']
                         scheduler.step(val_score)
 
+                        iou_score = val_metrics['IoU']
+                        pre_score = val_metrics['Precision']
+                        recall_score = val_metrics['Recall']
+                        acc_score = val_metrics['Accuracy']
+
+
                         best_dice = max(best_dice, val_score)
-                        logging.info('Validation Dice score: {}'.format(val_score))
+                        best_iou = max(best_iou, iou_score)
+                        best_pre = max(best_pre, pre_score)
+                        best_recall = max(best_recall, recall_score)
+                        best_acc = max(best_acc, acc_score)
                         try:
                             experiment.log({
                                 'learning rate': optimizer.param_groups[0]['lr'],
@@ -175,12 +205,21 @@ def train_model(
                         except:
                             pass
 
+
+        logging.info(
+            'Best: '
+            f"Dice: {best_dice:.4f}, "
+            f"IoU: {best_iou:.4f}, "
+            f"Precision: {best_pre:.4f}, "
+            f"Recall: {best_recall:.4f}, "
+            f"Accuracy: {best_acc:.4f}"
+        )
+
         if save_checkpoint:
             Path(dir_checkpoint).mkdir(parents=True, exist_ok=True)
             state_dict = model.state_dict()
             state_dict['mask_values'] = dataset.mask_values
             torch.save(state_dict, str(dir_checkpoint / 'checkpoint_epoch{}.pth'.format(epoch)))
-            logging.info('Best Dice score: {}'.format(best_dice))
             logging.info(f'Checkpoint {epoch} saved!')
 
 
